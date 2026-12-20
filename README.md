@@ -22,10 +22,12 @@ The matmul engine is done, write-up in [docs/matmul.md](docs/matmul.md) (tagged 
 
 ## Roadmap
 
-- stories260K end to end in simulation
-- stories15M on the ZCU104
-- Qwen3-0.6B on the ZCU104
-- Batching
-- Prefill and a request scheduler
-- Floating point
-- ASIC flow and tapeout
+- [x] Systolic matmul engine, three architectures compared through synthesis and implementation
+- [ ] stories260K (a 260K parameter Llama-style model) end to end in simulation, int8, matching the Python model bit for bit
+- [ ] stories15M on the ZCU104, weights streamed from DDR4 instead of on-chip memory
+- [ ] Qwen3-0.6B, a real chat model, running one request at a time on the board
+- [ ] Batching, measuring throughput and multiplier usage as batch size grows
+- [ ] Prefill (whole prompt at once) and a hardware scheduler so requests can join and leave
+- [ ] KV cache split between on-chip memory for recent tokens and DDR4 for older ones
+- [ ] 8-bit and 16-bit floating point multipliers next to int8, compared on accuracy and area
+- [ ] Compute tile through an open-source ASIC flow, then a real tapeout on a shuttle run
