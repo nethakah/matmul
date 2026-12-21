@@ -1,21 +1,21 @@
 module array #(
     parameter M = 8,
-    parameter N = 4,
     parameter K = 6,
-    parameter WIDTH = 8
+    parameter WIDTH = 8,
+    parameter ACC_WIDTH = 32
 )(
     input logic clk,
     input logic rst,
     input logic clr,
 
-    input logic [WIDTH-1:0] a_edge [0:M-1],
-    input logic [WIDTH-1:0] b_edge [0:K-1],
-    output logic [2*WIDTH+$clog2(N)-1:0] ab_out [0:M-1][0:K-1]
+    input logic signed [WIDTH-1:0] a_edge [0:M-1],
+    input logic signed [WIDTH-1:0] b_edge [0:K-1],
+    output logic signed [ACC_WIDTH-1:0] ab_out [0:M-1][0:K-1]
     // Note: we actually store an output matrix now because systolic is not in-order of entries like sequential
 );
 
-logic [WIDTH-1:0] a_wire [0:M-1][0:K]; // matA flows horizontally
-logic [WIDTH-1:0] b_wire [0:M][0:K-1]; // matB flows vertically
+logic signed [WIDTH-1:0] a_wire [0:M-1][0:K]; // matA flows horizontally
+logic signed [WIDTH-1:0] b_wire [0:M][0:K-1]; // matB flows vertically
 
 // instantiates edge inputs and places them onto boundary wires
 // (in other words, takes cols/rows of A/B and puts them on edges in prep for movement)
@@ -35,8 +35,8 @@ generate
     for (i=0; i<M; i++) begin : row
         for (j=0; j<K; j++) begin : col
             pe #(
-                .N (N),
-                .WIDTH (WIDTH)
+                .WIDTH (WIDTH),
+                .ACC_WIDTH (ACC_WIDTH)
             ) u_pe ( // dont forget instance name
                 .clk (clk),
                 .rst (rst),

@@ -2,7 +2,10 @@ module datapath #(
     parameter M = 8,
     parameter N = 4,
     parameter K = 6,
-    parameter WIDTH = 8
+    parameter WIDTH = 8,
+    parameter ACC_WIDTH = 32,
+    parameter RQ_MULT_WIDTH = 16, // zero-extended to 17 bits, fits the DSP48E2's 18-bit multiplier port
+    parameter RQ_SHIFT_WIDTH = 5 // shifts 0..31, enough to scale down anything in a 32-bit accumulator
 )(
     input logic clk,
     input logic rst,
@@ -11,13 +14,19 @@ module datapath #(
     input logic [WIDTH-1:0] s_axis_tdata,
     input logic s_axis_tvalid,
     input logic s_axis_tlast,
+    input logic s_axis_tuser, // sampled on the first beat: 1 = last tile, emit results then clear sums
     output logic s_axis_tready,
 
     //master
-    output logic [2*WIDTH+$clog2(N)-1:0] m_axis_tdata,
+    output logic [ACC_WIDTH-1:0] m_axis_tdata,
     output logic m_axis_tvalid,
     output logic m_axis_tlast,
     input logic m_axis_tready,
+
+    // requantization config, only changes between operations (a CSR in a real system)
+    input logic rq_en,
+    input logic [RQ_MULT_WIDTH-1:0] rq_mult,
+    input logic [RQ_SHIFT_WIDTH-1:0] rq_shift,
 
     //control.sv - logic here is ctrl sets busy=1, then waits until done=1
     input logic compute_busy,
@@ -72,19 +81,25 @@ generate
     end
 endgenerate
 
+// tiling: a partial tile leaves its sums in the PEs so the next tile adds onto them.
+// only the last tile of a reduction streams results out, and only it clears the accumulators
+logic last_tile; // latched from s_axis_tuser on the first beat of each operation
+logic acc_clr;
+assign acc_clr = clear && last_tile;
+
 // array.sv
-logic [WIDTH-1:0] a_edge [0:M-1];
-logic [WIDTH-1:0] b_edge [0:K-1];
-logic [2*WIDTH+$clog2(N)-1:0] ab_out [0:M-1][0:K-1]; // output matrix
+logic signed [WIDTH-1:0] a_edge [0:M-1]; // signed to match the array ports: unpacked array ports need identical element types
+logic signed [WIDTH-1:0] b_edge [0:K-1];
+logic signed [ACC_WIDTH-1:0] ab_out [0:M-1][0:K-1]; // output matrix
 array #(
     .M (M),
-    .N (N),
     .K (K),
-    .WIDTH (WIDTH)
+    .WIDTH (WIDTH),
+    .ACC_WIDTH (ACC_WIDTH)
 ) u_array (
     .clk (clk),
     .rst (rst),
-    .clr (clear),
+    .clr (acc_clr),
     .a_edge (a_edge),
     .b_edge (b_edge),
     .ab_out (ab_out)
@@ -102,6 +117,37 @@ logic b_valid [0:K-1];   // was mat B bank j's read an in-window/valid read?
 assign loaded = (load_cnt == M*N + N*K); // loaded all
 assign s_axis_tready = (load_cnt < M*N + N*K); // load entries until we get them all!
 
+/////////// REQUANTIZE (int32 -> int8) ///////////
+
+// out = saturate(round(acc * rq_mult / 2^rq_shift)) to [-128, 127], so results can feed the next layer as int8.
+// rounding is half up: add half of the divisor, then arithmetic shift (floor)
+localparam PROD_WIDTH = ACC_WIDTH + RQ_MULT_WIDTH + 1; // +1 because rq_mult gets a 0 sign bit to stay positive
+
+logic signed [ACC_WIDTH-1:0] raw_word; // next result entry to stream, straight from the array
+logic signed [PROD_WIDTH-1:0] rq_prod;
+logic signed [PROD_WIDTH-1:0] rq_half;
+logic signed [PROD_WIDTH-1:0] rq_shifted;
+logic signed [ACC_WIDTH-1:0] rq_word;
+logic signed [ACC_WIDTH-1:0] out_word;
+
+assign raw_word = ab_out[out_cnt/K][out_cnt%K];
+
+always_comb begin
+    rq_prod = raw_word * $signed({1'b0, rq_mult});
+    rq_half = (rq_shift == 0) ? '0 : PROD_WIDTH'(1) << (rq_shift - 1);
+    rq_shifted = (rq_prod + rq_half) >>> rq_shift; // >>> keeps the sign because the operand is signed
+
+    if (rq_shifted > 127) // int8 max
+        rq_word = 127;
+    else if (rq_shifted < -128) // int8 min
+        rq_word = -128;
+    else
+        rq_word = ACC_WIDTH'(rq_shifted); // fits in 8 bits here, so truncating keeps the sign extension
+end
+
+// requantized results go out sign-extended in the same 32-bit lane
+assign out_word = rq_en ? rq_word : raw_word;
+
 // calculation clock
 always_ff @(posedge clk) begin
     if (rst) begin
@@ -109,6 +155,7 @@ always_ff @(posedge clk) begin
         load_cnt <= '0;
         t <= '0;
         out_cnt <= '0;
+        last_tile <= 1'b1; // default: every operation is a complete single-tile multiply
 
         // outputs driven by datapath that are not handled elsewhere
         m_axis_tdata <= '0;
@@ -131,23 +178,30 @@ always_ff @(posedge clk) begin
     else if (s_axis_tvalid && s_axis_tready) begin // load
         load_cnt <= load_cnt + 1;
 
+        if (load_cnt == 0) begin
+            last_tile <= s_axis_tuser;
+        end
+
         if (s_axis_tlast != (load_cnt == M*N + N*K - 1)) begin
             frame_error <= 1'b1;
         end
-    end 
+    end
     else if (compute_busy) begin // if we are computing, advance (while t < 3N-3)
         if (t < M+N+K-3) begin // computing values:
         // (M-1) is vert distance to farthest row for B propagating down
         // (K-1) is horiz distance to farthest col for A propagating right
         // (N-1) is accumulation length for dot product (N terms)
             t <= t + 1;
+        end else if (!last_tile) begin
+            // partial tile: sums stay in the PEs for the next tile, nothing to stream
+            compute_done <= 1'b1;
         end else begin // (t == 3N-3) -> done computing
         // push ab_out
         // tvalid is gonna be double used to check "is slot full"
         // out_cnt is now leading by 1 = index of NEXT element to push
             if (!m_axis_tvalid) begin
                 // empty slot - load element and mark full
-                m_axis_tdata <= ab_out[out_cnt/K][out_cnt%K];
+                m_axis_tdata <= out_word;
                 m_axis_tvalid <= 1'b1;
                 m_axis_tlast <= (out_cnt == M*K-1); // is this the next element?
                 out_cnt <= out_cnt + 1;
@@ -159,7 +213,7 @@ always_ff @(posedge clk) begin
                     m_axis_tlast <= '0;
                     compute_done <= 1'b1;
                 end else begin // not last one yet
-                    m_axis_tdata <= ab_out[out_cnt/K][out_cnt%K];
+                    m_axis_tdata <= out_word;
                     m_axis_tlast <= (out_cnt == M*K-1);
                     out_cnt <= out_cnt + 1;
                 end
